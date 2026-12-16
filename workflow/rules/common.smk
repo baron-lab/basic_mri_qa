@@ -91,6 +91,12 @@ def get_sidecars(wildcards):
     return [str(sidecar) for sidecar in sidecars if sidecar.exists()]
 
 
+def get_scans_tsvs(wildcards):
+    """The scans.tsv of each session that has one, which list acquisition times."""
+    pattern = bids(root=str(bids_dir), suffix="scans.tsv", **sessions.wildcards)
+    return [path for path in sessions.expand(pattern) if Path(path).exists()]
+
+
 bids_dir = get_bids_dir()
 version = get_version()
 output_dir = bids_dir / "derivatives" / f"basic_mri_qa_v{version}"

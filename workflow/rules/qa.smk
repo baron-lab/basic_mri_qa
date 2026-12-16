@@ -24,6 +24,7 @@ rule aggregate_report:
     """Summarize the QA of all sessions in one html report."""
     input:
         summaries=sessions.expand(qa_summary),
+        scans_tsvs=get_scans_tsvs,
     output:
         report=output_dir / "aggregate_report.html",
     params:

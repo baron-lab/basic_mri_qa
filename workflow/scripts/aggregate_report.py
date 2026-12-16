@@ -3,6 +3,7 @@
 Called by the aggregate_report rule, which provides the `snakemake` object.
 """
 
+import csv
 import json
 import os
 import re
@@ -35,6 +36,7 @@ th { background-color: #3498db; color: white; vertical-align: bottom; }
 th:first-child, td:first-child { text-align: left; white-space: nowrap;
                                  position: sticky; left: 0; }
 td:first-child { background-color: white; }
+.date { white-space: nowrap; }
 tr.reference td { background-color: #ecf0f1; white-space: nowrap; }
 .warn { color: #c0392b; background-color: #fdecea; font-weight: bold;
         white-space: nowrap; }
@@ -76,6 +78,20 @@ def load_results(summary_paths):
             scan_type = re.sub(r"^sub-[^_]+_(ses-[^_]+_)?", "", name)
             scan_types[scan_type][session] = results["snr"]
     return sessions, dict(sorted(scan_types.items()))
+
+
+def load_start_times(scans_tsvs):
+    """Return {session: ISO time of its first scan}, from the BIDS scans.tsv files."""
+    start_times = {}
+    for path in scans_tsvs:
+        with open(path, encoding="utf-8-sig", newline="") as file:
+            rows = list(csv.DictReader(file, delimiter="\t"))
+        times = [row.get("acq_time") for row in rows]
+        times = [time for time in times if time and time != "n/a"]
+        if times:
+            session = Path(path).name.removesuffix("_scans.tsv").replace("_", " ")
+            start_times[session] = min(times)
+    return start_times
 
 
 def compare_sessions(results, mad_threshold, min_percent):
@@ -202,15 +218,18 @@ def make_chart(comparisons):
     )
 
 
-def make_table(sessions, scan_types, comparisons, report_dir):
+def make_table(sessions, start_times, scan_types, comparisons, report_dir):
+    """Table of SNRs, with sessions in order of date (those without a date are last)."""
+
     def row(cells, attributes=""):
         return f"<tr{attributes}>" + "".join(cells) + "</tr>"
 
     # <wbr> lets the long names wrap at underscores
-    header = ["<th>Session</th>"] + [
+    header = ["<th>Session</th>", "<th>Acquisition date</th>"] + [
         f"<th>{escape(name).replace('_', '_<wbr>')}</th>" for name in scan_types
     ]
-    medians, ranges = ["<td>Median</td>"], ["<td>Expected range</td>"]
+    medians = ["<td>Median</td>", "<td></td>"]
+    ranges = ["<td>Expected range</td>", "<td></td>"]
     for name in scan_types:
         c = comparisons[name]
         medians.append(f"<td>{c['median']:.1f}</td>" if c else "<td>-</td>")
@@ -222,9 +241,13 @@ def make_table(sessions, scan_types, comparisons, report_dir):
 
     rows = [row(header)]
     rows += [row(cells, " class='reference'") for cells in (medians, ranges)]
-    for session, path in sessions.items():
-        link = escape(os.path.relpath(path, report_dir), quote=True)
-        cells = [f"<td><a href='{link}'>{escape(session)}</a></td>"]
+    for session in sorted(sessions, key=lambda s: (start_times.get(s, "9999"), s)):
+        link = escape(os.path.relpath(sessions[session], report_dir), quote=True)
+        date = start_times.get(session, "-")[:10]
+        cells = [
+            f"<td><a href='{link}'>{escape(session)}</a></td>",
+            f"<td class='date'>{escape(date)}</td>",
+        ]
         for name, results in scan_types.items():
             result = results.get(session)
             if result is None:
@@ -240,8 +263,11 @@ def make_table(sessions, scan_types, comparisons, report_dir):
     return "<div class='scroll'><table>" + "".join(rows) + "</table></div>"
 
 
-def main(summary_paths, report_path, version, mad_threshold, min_percent):
+def main(
+    summary_paths, scans_tsvs, report_path, version, mad_threshold, min_percent
+):
     sessions, scan_types = load_results(summary_paths)
+    start_times = load_start_times(scans_tsvs)
     comparisons = {
         name: compare_sessions(results, mad_threshold, min_percent)
         for name, results in scan_types.items()
@@ -271,7 +297,7 @@ SNRs should not be compared between scan types.</p>{few_note}</div>
 <span style='color:#c0392b'>&#9670;</span> marks unusual values outside it.</p>
 {make_chart(comparisons)}</div>
 <h2>SNR values</h2>
-{make_table(sessions, scan_types, comparisons, Path(report_path).parent)}
+{make_table(sessions, start_times, scan_types, comparisons, Path(report_path).parent)}
 <div id='tip'></div><script>{TOOLTIP_SCRIPT}</script>
 </body></html>
 """
@@ -281,6 +307,7 @@ SNRs should not be compared between scan types.</p>{few_note}</div>
 if __name__ == "__main__":
     main(
         snakemake.input.summaries,
+        snakemake.input.scans_tsvs,
         snakemake.output.report,
         snakemake.params.version,
         **snakemake.params.snr_outliers,
