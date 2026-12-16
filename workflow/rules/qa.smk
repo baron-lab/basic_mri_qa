@@ -6,6 +6,8 @@ rule run_qa:
     input:
         images=get_images,
         sidecars=get_sidecars,
+        # Listed so that QA is redone when the library changes
+        library=Path(workflow.basedir) / "lib/qa_utils.py",
     output:
         summary=qa_summary,
     log:

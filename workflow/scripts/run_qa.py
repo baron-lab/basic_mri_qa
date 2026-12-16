@@ -1,44 +1,112 @@
-"""Run QA on every image of one subject/session.
+"""Run QA on every scan of one subject/session.
 
 Called by the run_qa rule, which provides the `snakemake` object.
 """
 
 import json
 import logging
+import re
+import sys
 from pathlib import Path
+
+import nibabel as nib
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+from qa_utils import calc_snr  # noqa: E402
 
 logger = logging.getLogger("run_qa")
 
 
-def load_sidecar(image_path):
+def sidecar_path(image_path, extension):
+    return Path(image_path.removesuffix(".gz")).with_suffix(extension)
+
+
+def group_scans(image_paths):
+    """Return {scan name: [image paths]}.
+
+    The real and imaginary parts of a scan are grouped as [real, imag], and named
+    without the part entity. Every other image is a scan by itself.
+    """
+    available = set(image_paths)
+    scans = {}
+    for path in image_paths:
+        real = path.replace("_part-imag", "_part-real")
+        imag = path.replace("_part-real", "_part-imag")
+        is_pair = real != imag and {real, imag} <= available
+        name = re.sub(r"\.nii(\.gz)?$", "", Path(path).name)
+        if is_pair:
+            scans[name.replace("_part-real", "").replace("_part-imag", "")] = [real, imag]
+        else:
+            scans[name] = [path]
+    return scans
+
+
+def load_image(paths):
+    """Load a scan as float32, or as complex64 if given [real, imag] paths."""
+    # Keeping the file open makes reading successive volumes of a .nii.gz efficient
+    parts = [nib.load(path, keep_file_open=True) for path in paths]
+    shape = parts[0].shape
+    if any(part.shape != shape for part in parts):
+        raise ValueError(f"Real and imaginary shapes differ: {paths}")
+
+    is_complex = len(parts) == 2
+    im = np.empty(shape, dtype=np.complex64 if is_complex else np.float32, order="F")
+    for part, target in zip(parts, (im.real, im.imag) if is_complex else (im,)):
+        # One volume at a time, since nibabel may use float64 (a lot of memory) to scale
+        for index in np.ndindex(shape[3:]):
+            target[(..., *index)] = part.dataobj[(..., *index)]
+    return im
+
+
+def load_metadata(image_path):
     """Return the contents of the JSON sidecar beside an image ({} if there is none)."""
-    sidecar = Path(image_path.removesuffix(".gz")).with_suffix(".json")
+    sidecar = sidecar_path(image_path, ".json")
     if not sidecar.exists():
-        logger.warning("No sidecar found for %s", image_path)
+        logger.warning("No JSON sidecar found for %s", image_path)
         return {}
     return json.loads(sidecar.read_text())
 
 
-def select_qa_methods(image_path, metadata):
-    """Return the QA functions to run on an image, based on its sidecar metadata.
+def load_bvals(image_path):
+    """Return the b-values of an image (None if there is no .bval sidecar)."""
+    sidecar = sidecar_path(image_path, ".bval")
+    return np.loadtxt(sidecar).ravel() if sidecar.exists() else None
 
-    Each function is called as method(image_path, metadata) and returns a
-    JSON-serializable dict of results.
+
+def snr(im, metadata, bvals):
+    return calc_snr(im, metadata, bvals)
+
+
+def select_qa_methods(metadata, bvals):
+    """Return the QA functions to run on a scan, based on its sidecars.
+
+    Each function is called as method(im, metadata, bvals) and returns a
+    JSON-serializable dict of results. It should raise RuntimeError if the scan is not
+    suitable, which is recorded in the results without stopping the other QA.
     """
-    # TODO: implement QA methods and choose between them here
-    return []
+    return [snr]
 
 
-def run_qa(image_path):
-    metadata = load_sidecar(image_path)
-    methods = select_qa_methods(image_path, metadata)
-    logger.info("%s: %d QA methods", Path(image_path).name, len(methods))
-    return {method.__name__: method(image_path, metadata) for method in methods}
+def run_qa(name, paths):
+    logger.info("Processing %s", name)
+    metadata = load_metadata(paths[0])
+    bvals = load_bvals(paths[0])
+    im = load_image(paths)
+
+    results = {"images": [Path(path).name for path in paths]}
+    for method in select_qa_methods(metadata, bvals):
+        try:
+            results[method.__name__] = method(im, metadata, bvals)
+        except RuntimeError as err:
+            logger.warning("%s failed for %s: %s", method.__name__, name, err)
+            results[method.__name__] = {"error": str(err)}
+    return results
 
 
 def main(image_paths, summary_path):
-    # Placeholder output: {image path: {method name: results}}
-    summary = {image_path: run_qa(image_path) for image_path in image_paths}
+    scans = group_scans(image_paths)
+    summary = {name: run_qa(name, paths) for name, paths in scans.items()}
     Path(summary_path).write_text(json.dumps(summary, indent=2) + "\n")
 
 

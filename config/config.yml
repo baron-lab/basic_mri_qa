@@ -33,8 +33,12 @@ exclude_participant_label: []
 #     suffix: T1w
 filters: {}
 
+# Image types to skip, by BIDS suffix. Setting this in your own config replaces the
+# whole list, so include TB1map there if you still want to skip it.
+exclude_suffix: [TB1map]
+
 # Resources for each subject/session job.
 resources:
-  threads: 1
+  threads: 2
   mem_mb: 8000
   runtime: 60  # minutes

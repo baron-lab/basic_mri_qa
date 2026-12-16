@@ -50,6 +50,8 @@ def find_images():
             continue
         if included and subject not in included:
             continue
+        if image.entities.get("suffix") in config["exclude_suffix"]:
+            continue
         found[subject, image.entities.get("session")].append(image.path)
 
     if not found:
@@ -80,10 +82,11 @@ def get_images(wildcards):
 
 
 def get_sidecars(wildcards):
-    """JSON sidecars located beside the images (BIDS inheritance is not handled)."""
+    """Sidecars located beside the images (BIDS inheritance is not handled)."""
     sidecars = [
-        Path(image.removesuffix(".gz")).with_suffix(".json")
+        Path(image.removesuffix(".gz")).with_suffix(extension)
         for image in get_images(wildcards)
+        for extension in (".json", ".bval")
     ]
     return [str(sidecar) for sidecar in sidecars if sidecar.exists()]
 
