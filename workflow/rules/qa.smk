@@ -18,3 +18,17 @@ rule run_qa:
         runtime=config["resources"]["runtime"],
     script:
         "../scripts/run_qa.py"
+
+
+rule aggregate_report:
+    """Summarize the QA of all sessions in one html report."""
+    input:
+        summaries=sessions.expand(qa_summary),
+    output:
+        report=output_dir / "aggregate_report.html",
+    params:
+        version=version,
+        snr_outliers=config["snr_outliers"],
+    localrule: True
+    script:
+        "../scripts/aggregate_report.py"

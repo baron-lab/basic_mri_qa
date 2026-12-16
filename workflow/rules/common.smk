@@ -92,7 +92,8 @@ def get_sidecars(wildcards):
 
 
 bids_dir = get_bids_dir()
-output_dir = bids_dir / "derivatives" / f"basic_mri_qa_v{get_version()}"
+version = get_version()
+output_dir = bids_dir / "derivatives" / f"basic_mri_qa_v{version}"
 images = find_images()
 sessions = build_sessions()
 

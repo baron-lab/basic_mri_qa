@@ -10,5 +10,5 @@ include: "rules/qa.smk"
 
 rule all:
     input:
-        sessions.expand(qa_summary),
+        rules.aggregate_report.output.report,
     default_target: True
