@@ -1,0 +1,14 @@
+from snakebids import bids
+
+
+configfile: workflow.source_path("../config/config.yml")
+
+
+include: "rules/common.smk"
+include: "rules/qa.smk"
+
+
+rule all:
+    input:
+        sessions.expand(qa_summary),
+    default_target: True
