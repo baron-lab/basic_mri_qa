@@ -43,6 +43,11 @@ snr_outliers:
   mad_threshold: 3.5  # robust standard deviations (from the median absolute deviation)
   min_percent: 15  # percent of the median
 
+# The same for the size of the signal mask, which can show ghosting.
+mask_size_outliers:
+  mad_threshold: 3.5
+  min_percent: 15
+
 # Resources for each subject/session job.
 resources:
   threads: 2

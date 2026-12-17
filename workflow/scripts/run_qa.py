@@ -12,6 +12,12 @@ from pathlib import Path
 
 import nibabel as nib
 import numpy as np
+from nibabel.orientations import (
+    apply_orientation,
+    axcodes2ornt,
+    io_orientation,
+    ornt_transform,
+)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 from qa_utils import calc_snr  # noqa: E402
@@ -43,21 +49,61 @@ def group_scans(image_paths):
     return scans
 
 
-def load_image(paths):
-    """Load a scan as float32, or as complex64 if given [real, imag] paths."""
+def to_ras(affine):
+    """Return the transform that reorients an image's voxel axes to the closest RAS+.
+
+    After it, the first three axes run left to right, posterior to anterior and
+    inferior to superior in the patient frame. Axes are only flipped and swapped (no
+    interpolation), so oblique images get the closest orientation.
+    """
+    return ornt_transform(io_orientation(affine), axcodes2ornt("RAS"))
+
+
+def load_image(paths, transform):
+    """Load a scan as float32, or as complex64 if given [real, imag] paths.
+
+    The first three axes are reoriented with transform (see to_ras).
+    """
     # Keeping the file open makes reading successive volumes of a .nii.gz efficient
     parts = [nib.load(path, keep_file_open=True) for path in paths]
     shape = parts[0].shape
     if any(part.shape != shape for part in parts):
         raise ValueError(f"Real and imaginary shapes differ: {paths}")
 
+    # Shape after reorienting, found without allocating memory
+    shape_3d = apply_orientation(np.broadcast_to(np.float32(0), shape[:3]), transform)
     is_complex = len(parts) == 2
-    im = np.empty(shape, dtype=np.complex64 if is_complex else np.float32, order="F")
+    im = np.empty(
+        shape_3d.shape + shape[3:],
+        dtype=np.complex64 if is_complex else np.float32,
+        order="F",
+    )
     for part, target in zip(parts, (im.real, im.imag) if is_complex else (im,)):
         # One volume at a time, since nibabel may use float64 (a lot of memory) to scale
         for index in np.ndindex(shape[3:]):
-            target[(..., *index)] = part.dataobj[(..., *index)]
+            volume = np.asarray(part.dataobj[(..., *index)])
+            target[(..., *index)] = apply_orientation(volume, transform)
     return im
+
+
+# Factors to convert NIfTI spatial units to mm (unset units are usually mm)
+MM_PER_UNIT = {"meter": 1000.0, "mm": 1.0, "micron": 0.001, "unknown": 1.0}
+
+
+def load_voxel_size(image_path, transform):
+    """Return the voxel size of an image in mm, from its NIfTI header.
+
+    The sizes are reordered to match the axes after reorienting with transform.
+    """
+    header = nib.load(image_path).header
+    unit = header.get_xyzt_units()[0]
+    if unit not in MM_PER_UNIT:
+        logger.warning("Unknown spatial unit %r in %s; assuming mm", unit, image_path)
+    scale = MM_PER_UNIT.get(unit, 1.0)
+    sizes = [0.0] * 3
+    for axis, size in enumerate(header.get_zooms()[:3]):
+        sizes[int(transform[axis, 0])] = float(size) * scale
+    return sizes
 
 
 def load_metadata(image_path):
@@ -75,16 +121,19 @@ def load_bvals(image_path):
     return np.loadtxt(sidecar).ravel() if sidecar.exists() else None
 
 
-def snr(im, metadata, bvals, figure_path):
-    return calc_snr(im, metadata, bvals, figure_path=figure_path)
+def snr(im, metadata, bvals, voxel_size, figure_path):
+    return calc_snr(
+        im, metadata, bvals, voxel_size=voxel_size, figure_path=figure_path
+    )
 
 
 def select_qa_methods(metadata, bvals):
     """Return the QA functions to run on a scan, based on its sidecars.
 
-    Each function is called as method(im, metadata, bvals, figure_path) and returns a
-    JSON-serializable dict of results. It may save a png figure of the scan to
-    figure_path, which is then linked in the results. It should raise RuntimeError if the scan is not
+    Each function is called as method(im, metadata, bvals, voxel_size, figure_path) and
+    returns a JSON-serializable dict of results. The image axes are in the patient frame
+    (RAS+, see to_ras), and voxel_size is in mm. The method may save a png figure of the
+    scan to figure_path, which is then linked in the results. It should raise RuntimeError if the scan is not
     suitable, which is recorded in the results without stopping the other QA.
     """
     return [snr]
@@ -94,14 +143,21 @@ def run_qa(name, paths, figure_dir, summary_dir):
     logger.info("Processing %s", name)
     metadata = load_metadata(paths[0])
     bvals = load_bvals(paths[0])
-    im = load_image(paths)
+    affine = nib.load(paths[0]).affine
+    transform = to_ras(affine)
+    voxel_size = load_voxel_size(paths[0], transform)
+    im = load_image(paths, transform)
 
-    results = {"images": [Path(path).name for path in paths]}
+    results = {
+        "images": [Path(path).name for path in paths],
+        # Orientation of the stored voxel axes; QA uses them reoriented to RAS
+        "voxel_axes": "".join(nib.aff2axcodes(affine)),
+    }
     for method in select_qa_methods(metadata, bvals):
         figure_path = figure_dir / method.__name__ / f"{name}.png"
         figure_path.parent.mkdir(parents=True, exist_ok=True)
         try:
-            result = method(im, metadata, bvals, figure_path)
+            result = method(im, metadata, bvals, voxel_size, figure_path)
             if figure_path.exists():
                 # Relative to the summary JSON, so the outputs can be moved together
                 result["figure"] = os.path.relpath(figure_path, summary_dir)

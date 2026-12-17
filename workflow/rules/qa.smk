@@ -32,6 +32,7 @@ rule aggregate_report:
     params:
         version=version,
         snr_outliers=config["snr_outliers"],
+        mask_size_outliers=config["mask_size_outliers"],
     localrule: True
     script:
         "../scripts/aggregate_report.py"

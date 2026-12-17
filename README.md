@@ -2,8 +2,9 @@
 
 A [Snakemake](https://snakemake.readthedocs.io) pipeline for basic quality assurance of
 MRI data in a [BIDS](https://bids.org) dataset. It measures the signal-to-noise ratio
-(SNR) of every scan, compares each scan with the same scan type in all other sessions,
-and writes an HTML report that highlights unusual values.
+(SNR) of every scan and the size of the object in it, compares each scan with the same
+scan type in all other sessions, and writes an HTML report that highlights unusual
+values.
 
 ## Installation
 
@@ -36,6 +37,7 @@ Optional settings:
 | `filters` | `{}` | Restrict the images checked by BIDS entities (pybids names), e.g. `{datatype: [anat, dwi]}` |
 | `exclude_suffix` | `[TB1map]` | Image types to skip, by BIDS suffix. Your list replaces the default list |
 | `snr_outliers` | `mad_threshold: 3.5`, `min_percent: 15` | When an SNR is marked as unusual (see [The report](#the-report)) |
+| `mask_size_outliers` | `mad_threshold: 3.5`, `min_percent: 15` | When a mask size is marked as unusual |
 | `resources` | 2 threads, 8000 MB, 60 min | Resources for each subject/session job |
 
 Quote numeric subject labels (e.g. `["001"]`) so that leading zeros are kept. Anything
@@ -97,27 +99,47 @@ SNR is the median signal magnitude divided by the standard deviation of the nois
   magnitude noise, which is about half as large. **SNRs from complex and magnitude scans
   are therefore not comparable**, and neither are SNRs from different scan types.
 
-For each scan, a picture is saved showing the slice with the most signal beside its
-noise mask. A poor mask is the most likely cause of a wrong SNR, so check these
+For each scan, a picture is saved showing sagittal, coronal and axial slices (each the
+one with the most signal along its axis) above the same slices of its noise mask. A poor mask is the most likely cause of a wrong SNR, so check these
 pictures for any scan that is flagged.
+
+## Mask size
+
+The size of the signal mask is measured along each axis of the patient frame:
+left-right (x), posterior-anterior (y) and inferior-superior (z), in mm. Scans can be
+stored with their voxel axes in different orders, so each image is first reoriented to
+the closest RAS+ orientation from its NIfTI header (by flipping and swapping axes, with
+no interpolation; oblique scans get the closest axes). The voxel sizes come from the
+header too. It is the extent of the mask: the
+distance between the 1st and 99th percentiles of the distances of the signal voxels
+from the mask's center of mass along that axis, so that a few stray voxels do not
+count. The field of view is treated as circular (periodic), as it is in MRI, so an
+object that wraps around from one edge of the field of view to the other has the same
+size as if it did not.
+
+Ghosts are included in the signal mask, so an unusually large size can be a sign of
+ghosting along that axis, usually a phase-encoding direction. A size that differs in
+either direction can also mean a poor mask or a differently sized or positioned object.
 
 ## The report
 
 `aggregate_report.html` groups the scans by type (the scan name without subject and
-session) and compares each session's SNR with the median for that type. An SNR is
-marked as unusual if it differs from the median by more than both:
+session) and compares each session's SNR and mask sizes with the median for that type.
+A value is marked as unusual if it differs from the median by more than both of these,
+set separately for SNR (`snr_outliers`) and mask size (`mask_size_outliers`):
 
 - `mad_threshold` robust standard deviations (1.4826 × the median absolute deviation), and
 - `min_percent` percent of the median.
 
 Scan types with fewer than 4 sessions are not checked. The report contains:
 
-- a list of scans to check: unusual SNRs and scans whose SNR could not be measured;
+- a list of scans to check: unusual values and scans whose SNR could not be measured;
 - a chart of every SNR relative to the median of its scan type;
 - a table of all SNRs, with sessions ordered by acquisition date, taken from each
-  session's `_scans.tsv`.
+  session's `_scans.tsv`;
+- charts of the mask size along x, y and z relative to the median of each scan type.
 
-Click an SNR in the table, or a mark in the chart, to open the picture of its mask.
+Click an SNR in the table, or a mark in any chart, to open the picture of its mask.
 
 ## License
 

@@ -20,6 +20,7 @@ STYLE = """
 body { font-family: Arial, sans-serif; margin: 20px; background-color: #f5f5f5;
        color: #2c3e50; }
 h1 { border-bottom: 3px solid #3498db; padding-bottom: 10px; }
+h3 { color: #34495e; margin-bottom: 0; }
 h2 { color: #34495e; border-bottom: 2px solid #95a5a6; padding-bottom: 5px;
      margin-top: 30px; }
 .summary-box { background-color: white; padding: 15px; border-radius: 5px;
@@ -106,52 +107,87 @@ def figure_link(result, report_dir):
     return escape(os.path.relpath(result["figure"], report_dir), quote=True)
 
 
-def compare_sessions(results, mad_threshold, min_percent):
-    """Find the sessions with an unusual SNR for one scan type.
+def compare_sessions(by_session, mad_threshold, min_percent):
+    """Find the sessions with an unusual value of a metric, for one scan type.
 
-    An SNR is unusual if its distance from the median exceeds both mad_threshold robust
-    standard deviations (1.4826 * median absolute deviation) and min_percent of the
-    median. Returns None if no session has an SNR.
+    by_session is {session: value}. A value is unusual if its distance from the median
+    exceeds both mad_threshold robust standard deviations (1.4826 * median absolute
+    deviation) and min_percent of the median. Returns None if there are no values.
     """
-    snrs = {session: r["snr"] for session, r in results.items() if "snr" in r}
-    if not snrs:
+    if not by_session:
         return None
-    values = np.array(list(snrs.values()))
+    values = np.array(list(by_session.values()))
     median = float(np.median(values))
     limit = None
     if len(values) >= MIN_SESSIONS:
         robust_std = 1.4826 * float(np.median(np.abs(values - median)))
         limit = max(mad_threshold * robust_std, min_percent / 100 * median)
     return {
-        "snrs": snrs,
+        "values": by_session,
         "median": median,
         "limit": limit,
-        "percent": {s: 100 * (snr / median - 1) for s, snr in snrs.items()},
+        "percent": {s: 100 * (v / median - 1) for s, v in by_session.items()},
         "unusual": {
-            s for s, snr in snrs.items() if limit and abs(snr - median) > limit
+            s for s, v in by_session.items() if limit and abs(v - median) > limit
         },
     }
 
 
-def make_warnings(scan_types, comparisons, report_dir):
+def compare_metric(scan_types, get_value, mad_threshold, min_percent):
+    """Return {scan type: comparison} for the metric that get_value(result) returns.
+
+    get_value returns None for results without the metric.
+    """
+    comparisons = {}
+    for scan_type, results in scan_types.items():
+        values = {s: get_value(r) for s, r in results.items() if "error" not in r}
+        values = {s: v for s, v in values.items() if v is not None}
+        comparisons[scan_type] = compare_sessions(values, mad_threshold, min_percent)
+    return comparisons
+
+
+class Metric:
+    """A metric shown in the report, e.g. the SNR."""
+
+    def __init__(self, name, comparisons, digits=1, unit=""):
+        self.name = name
+        self.comparisons = comparisons
+        self.digits = digits
+        self.unit = unit
+
+    def format(self, value):
+        return f"{value:.{self.digits}f}{self.unit}"
+
+
+def make_warnings(scan_types, metrics, report_dir):
+    """List failed scans and unusual values of every metric, one item per scan."""
     items = []
     for scan_type, results in scan_types.items():
-        comparison = comparisons[scan_type]
         for session, result in results.items():
             scan = f"<b>{escape(session)}</b>, {escape(scan_type)}"
             if "error" in result:
                 items.append(f"{scan}: SNR failed. {escape(result['error'])}")
-            elif session in comparison["unusual"]:
-                percent = comparison["percent"][session]
+                continue
+            problems = []
+            for metric in metrics:
+                comparison = metric.comparisons[scan_type]
+                if comparison and session in comparison["unusual"]:
+                    percent = comparison["percent"][session]
+                    problems.append(
+                        f"{metric.name} "
+                        f"{metric.format(comparison['values'][session])} is "
+                        f"{abs(percent):.0f}% {'above' if percent > 0 else 'below'} "
+                        f"the median of {metric.format(comparison['median'])}"
+                    )
+            if problems:
                 link = figure_link(result, report_dir)
                 items.append(
-                    f"{scan}: SNR {result['snr']:.1f} is {abs(percent):.0f}% "
-                    f"{'above' if percent > 0 else 'below'} the median of "
-                    f"{comparison['median']:.1f}"
+                    f"{scan}: "
+                    + "; ".join(problems)
                     + (f" (<a href='{link}' target='_blank'>mask</a>)" if link else "")
                 )
     if not items:
-        return "<div class='ok-box'>No unusual SNRs were found.</div>"
+        return "<div class='ok-box'>No unusual values were found.</div>"
     return (
         f"<div class='warning-box'><b>Scans to check: {len(items)}</b><ul>"
         + "".join(f"<li>{item}</li>" for item in items)
@@ -159,38 +195,75 @@ def make_warnings(scan_types, comparisons, report_dir):
     )
 
 
-def make_chart(scan_types, comparisons, report_dir):
-    """Plot each SNR relative to the median of its scan type, one row per type.
+def nice_step(span, target_ticks=8):
+    """Return a round tick spacing (1, 2 or 5 times a power of 10) for an axis span."""
+    raw = span / target_ticks
+    power = 10 ** np.floor(np.log10(raw))
+    return next(m * power for m in (1, 2, 5, 10) if m * power >= raw)
 
-    Clicking a mark opens the mask figure of that scan.
+
+def make_chart(scan_types, metric, report_dir, absolute=False):
+    """Plot each value of a metric, one row per scan type.
+
+    The horizontal axis is the percent difference from the median of each scan type, or
+    with absolute=True the value itself (in the metric's unit), with a tick marking the
+    median of each row. Clicking a mark opens the mask figure of that scan.
     """
-    comparisons = {k: c for k, c in comparisons.items() if c}
+    comparisons = {k: c for k, c in metric.comparisons.items() if c}
+    if not comparisons:
+        return "<p>No values.</p>"
     left, right, row_height, top = 330, 1070, 30, 30
     bottom = top + row_height * len(comparisons)
 
-    # Axis covers all points and limits, but stops at 100% so that one extreme value
-    # does not squash the rest
-    extent = [25.0]
-    for c in comparisons.values():
-        extent += [abs(p) for p in c["percent"].values()]
-        extent.append(100 * (c["limit"] or 0) / c["median"])
-    axis_max = min(100, 5 * np.ceil(max(extent) * 1.05 / 5))
-    tick_step = 10 if axis_max <= 50 else 25
+    if absolute:
+        # Axis covers all values and expected ranges
+        ends = []
+        for c in comparisons.values():
+            ends += list(c["values"].values())
+            ends += [c["median"] - (c["limit"] or 0), c["median"] + (c["limit"] or 0)]
+        low, high = min(ends), max(ends)
+        pad = 0.05 * (high - low) or 0.5
+        step = nice_step(high - low + 2 * pad)
+        axis_min = step * np.floor((low - pad) / step)
+        axis_max = step * np.ceil((high + pad) / step)
+        ticks = np.arange(axis_min, axis_max + step / 2, step)
 
-    def x(percent):
-        clipped = np.clip(percent, -axis_max, axis_max)
-        return left + (right - left) * (clipped + axis_max) / (2 * axis_max)
+        def position(c, value):
+            return value
+
+        def x(value):
+            return left + (right - left) * (value - axis_min) / (axis_max - axis_min)
+
+        tick_labels = [(t, f"{t:g}{metric.unit}", "#e3e7e8") for t in ticks]
+    else:
+        # Axis covers all points and limits, but stops at 100% so that one extreme
+        # value does not squash the rest
+        extent = [25.0]
+        for c in comparisons.values():
+            extent += [abs(p) for p in c["percent"].values()]
+            extent.append(100 * (c["limit"] or 0) / c["median"])
+        axis_max = min(100, 5 * np.ceil(max(extent) * 1.05 / 5))
+        tick_step = 10 if axis_max <= 50 else 25
+
+        def position(c, value):
+            return 100 * (value / c["median"] - 1)
+
+        def x(percent):
+            clipped = np.clip(percent, -axis_max, axis_max)
+            return left + (right - left) * (clipped + axis_max) / (2 * axis_max)
+
+        tick_labels = [
+            (t, "median" if t == 0 else f"{t:+d}%", "#7f8c8d" if t == 0 else "#e3e7e8")
+            for t in range(-100, 101, tick_step)
+            if abs(t) <= axis_max
+        ]
 
     parts = []
-    for tick in range(-100, 101, tick_step):
-        if abs(tick) > axis_max:
-            continue
-        color = "#7f8c8d" if tick == 0 else "#e3e7e8"
-        label = "median" if tick == 0 else f"{tick:+d}%"
+    for tick, label, color in tick_labels:
         parts.append(
             f"<line x1='{x(tick):.1f}' x2='{x(tick):.1f}' y1='{top}' y2='{bottom}' "
             f"stroke='{color}'/><text x='{x(tick):.1f}' y='{top - 10}' "
-            f"text-anchor='middle'>{label}</text>"
+            f"text-anchor='middle'>{escape(label)}</text>"
         )
     bands, marks = [], []
     for row, (scan_type, c) in enumerate(comparisons.items()):
@@ -200,15 +273,22 @@ def make_chart(scan_types, comparisons, report_dir):
             f"{escape(scan_type)}</text>"
         )
         if c["limit"]:
-            limit = 100 * c["limit"] / c["median"]
+            x0 = x(position(c, c["median"] - c["limit"]))
+            x1 = x(position(c, c["median"] + c["limit"]))
             bands.append(
-                f"<rect x='{x(-limit):.1f}' width='{x(limit) - x(-limit):.1f}' "
+                f"<rect x='{x0:.1f}' width='{x1 - x0:.1f}' "
                 f"y='{y - 10}' height='20' rx='4' fill='#e8eef2'/>"
             )
+        if absolute:
+            xm = x(c["median"])
+            bands.append(
+                f"<line x1='{xm:.1f}' x2='{xm:.1f}' y1='{y - 11}' y2='{y + 11}' "
+                "stroke='#7f8c8d' stroke-width='2'/>"
+            )
         # Unusual values last, so that they are drawn on top
-        for session in sorted(c["snrs"], key=lambda s: s in c["unusual"]):
+        for session in sorted(c["values"], key=lambda s: s in c["unusual"]):
             percent = c["percent"][session]
-            cx = x(percent)
+            cx = x(position(c, c["values"][session]))
             if session in c["unusual"]:
                 marks.append(
                     f"<path d='M{cx:.1f} {y - 8}l8 8l-8 8l-8 -8z' fill='#c0392b' "
@@ -221,8 +301,9 @@ def make_chart(scan_types, comparisons, report_dir):
                 )
             link = figure_link(scan_types[scan_type][session], report_dir)
             tip = (
-                f"{session}\n{scan_type}\nSNR {c['snrs'][session]:.1f} "
-                f"({percent:+.0f}% from median {c['median']:.1f})"
+                f"{session}\n{scan_type}\n"
+                f"{metric.name} {metric.format(c['values'][session])} "
+                f"({percent:+.0f}% from median {metric.format(c['median'])})"
                 + ("\nClick to see the mask" if link else "")
             )
             hit = (
@@ -230,9 +311,10 @@ def make_chart(scan_types, comparisons, report_dir):
                 f"data-tip='{escape(tip, quote=True)}'/>"
             )
             marks.append(f"<a href='{link}' target='_blank'>{hit}</a>" if link else hit)
+    relative = "" if absolute else " relative to the median of its scan type"
     return (
         f"<svg viewBox='0 0 1100 {bottom + 10}' role='img' "
-        "aria-label='SNR of each session relative to the median of its scan type'>"
+        f"aria-label='{escape(metric.name, quote=True)} of each session{relative}'>"
         + "".join(bands + parts + marks)
         + "</svg>"
     )
@@ -291,44 +373,80 @@ def make_table(sessions, start_times, scan_types, comparisons, report_dir):
     return "<div class='scroll'><table>" + "".join(rows) + "</table></div>"
 
 
-def main(
-    summary_paths, scans_tsvs, report_path, version, mad_threshold, min_percent
-):
+def mask_size_getter(axis):
+    def get_value(result):
+        sizes = result.get("mask_size_mm")
+        return sizes[axis] if sizes else None
+
+    return get_value
+
+
+def main(summary_paths, scans_tsvs, report_path, version, snr_outliers, size_outliers):
     report_dir = Path(report_path).parent
     sessions, scan_types = load_results(summary_paths)
     start_times = load_start_times(scans_tsvs)
-    comparisons = {
-        name: compare_sessions(results, mad_threshold, min_percent)
-        for name, results in scan_types.items()
-    }
+    snr = Metric(
+        "SNR", compare_metric(scan_types, lambda r: r.get("snr"), **snr_outliers)
+    )
+    sizes = [
+        Metric(
+            f"Mask size {direction}",
+            compare_metric(scan_types, mask_size_getter(i), **size_outliers),
+            digits=2,
+            unit=" mm",
+        )
+        for i, direction in enumerate(
+            ["left-right (x)", "posterior-anterior (y)", "inferior-superior (z)"]
+        )
+    ]
+    comparisons = snr.comparisons
     few = [n for n, c in comparisons.items() if c and c["limit"] is None]
     few_note = (
         f"<p>Not checked for unusual values, as fewer than {MIN_SESSIONS} sessions have "
-        f"an SNR: {escape(', '.join(few))}.</p>"
+        f"results: {escape(', '.join(few))}.</p>"
         if few
         else ""
+    )
+    size_charts = "".join(
+        f"<h3>{escape(metric.name)}</h3>{make_chart(scan_types, metric, report_dir, absolute=True)}"
+        for metric in sizes
     )
     title = "Basic MRI QA: aggregate report"
     html = f"""<!DOCTYPE html>
 <html lang='en'><head><meta charset='utf-8'><title>{title}</title>
 <style>{STYLE}</style></head><body>
 <h1>{title}</h1>
-{make_warnings(scan_types, comparisons, report_dir)}
+{make_warnings(scan_types, [snr, *sizes], report_dir)}
 <div class='summary-box'>{len(sessions)} sessions, {len(scan_types)} scan types,
 basic_mri_qa v{escape(version)}.
-<p>Each scan is compared with the same scan type in all other sessions. An SNR is marked
-as unusual if it differs from the median by more than {min_percent:g}% and by more than
-{mad_threshold:g} robust standard deviations (from the median absolute deviation).
-SNRs should not be compared between scan types.</p>{few_note}</div>
+<p>Each scan is compared with the same scan type in all other sessions. A value is
+marked as unusual if it differs from the median by more than a minimum percentage and by
+more than a number of robust standard deviations (from the median absolute deviation):
+{snr_outliers['min_percent']:g}% and {snr_outliers['mad_threshold']:g} for SNR, and
+{size_outliers['min_percent']:g}% and {size_outliers['mad_threshold']:g} for mask size.
+Values should not be compared between scan types.</p>{few_note}</div>
 <h2>SNR relative to the median of each scan type</h2>
 <div class='summary-box'>
 <p>Each mark is one session; hover for details, or click to see the mask used for
 the SNR. Grey bands show the expected range, and
 <span style='color:#c0392b'>&#9670;</span> marks unusual values outside it.</p>
-{make_chart(scan_types, comparisons, report_dir)}</div>
+{make_chart(scan_types, snr, report_dir)}</div>
 <h2>SNR values</h2>
-<p>Click an SNR to see the slice of the scan with the most signal beside its mask.</p>
+<p>Click an SNR to see three orthogonal slices of the scan above its mask.</p>
 {make_table(sessions, start_times, scan_types, comparisons, report_dir)}
+<h2>Mask size</h2>
+<div class='summary-box'>
+<p>The extent of the signal mask along each axis of the patient frame (from the NIfTI
+header; for oblique scans, the closest image axis): the distance between the 1st and
+99th percentiles of the distances of the signal voxels from the mask's center of mass
+along that axis, so that a few stray voxels do not count. The field of view is treated
+as circular, so an object that wraps around from one edge to the other is not counted
+as larger. Ghosts are included in the signal mask, so an unusually large
+size can be a sign of ghosting along that axis, usually a phase-encoding direction.
+Each mark is one session; hover for details, or click to see the mask. Dark ticks show
+the median of each scan type, grey bands the expected range, and
+<span style='color:#c0392b'>&#9670;</span> marks unusual values outside it.</p>
+{size_charts}</div>
 <div id='tip'></div><script>{TOOLTIP_SCRIPT}</script>
 </body></html>
 """
@@ -341,5 +459,6 @@ if __name__ == "__main__":
         snakemake.input.scans_tsvs,
         snakemake.output.report,
         snakemake.params.version,
-        **snakemake.params.snr_outliers,
+        snakemake.params.snr_outliers,
+        snakemake.params.mask_size_outliers,
     )

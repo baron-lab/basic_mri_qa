@@ -120,32 +120,88 @@ def group_coils(n_images, metadata):
     return images.reshape(n_coils, -1), echo_times
 
 
-def save_mask_figure(image, signal_mask, path, title="", volume=None):
-    """Save a slice of a 3D image beside the same slice of its mask.
+def circular_offsets(positions, n):
+    """Return signed distances of positions from their circular center of mass.
 
-    The slice (along the 3rd axis) is the one with the most signal in the mask.
+    The positions (0 to n - 1) are treated as points on a circle, as in an MRI field of
+    view, where anything beyond one edge wraps around to the other. The distances are
+    in the range -n/2 to n/2.
     """
-    z = int(np.argmax(signal_mask.sum(axis=(0, 1))))
+    angles = 2 * np.pi * positions / n
+    center = np.angle(np.mean(np.exp(1j * angles))) * n / (2 * np.pi)
+    return (positions - center + n / 2) % n - n / 2
+
+
+def mask_size(mask, voxel_size, percentile=1):
+    """Return the extent of a 3D mask along each axis, in the units of voxel_size.
+
+    The extent along an axis is the distance between the given low and high
+    percentiles (1st and 99th by default) of the distances of the mask voxels from the
+    mask's center of mass along it, so that a few stray voxels do not count. The field
+    of view is treated as circular, so an object that wraps around from one edge to
+    the other has the same extent as if it did not. Anything else included in the mask
+    away from the object, such as a ghost, makes the extent larger along the axis it
+    lies on.
+    """
+    sizes = []
+    for axis, positions in enumerate(np.nonzero(mask)):
+        if positions.size == 0:
+            sizes.append(0.0)
+            continue
+        offsets = circular_offsets(positions, mask.shape[axis])
+        low, high = np.percentile(offsets, [percentile, 100 - percentile])
+        sizes.append(float((high - low + 1) * voxel_size[axis]))
+    return sizes
+
+
+def save_mask_figure(image, signal_mask, path, title="", volume=None, voxel_size=None):
+    """Save three orthogonal slices of a 3D image above the same slices of its mask.
+
+    Each slice is the one with the most signal in the mask along its axis. Slices
+    across the x axis show the y-z plane, and so on, so anything in the mask beyond the
+    ends of the object along any axis can be seen. The image axes should be in the RAS+
+    patient frame, so that the views are sagittal, coronal and axial.
+    """
+    voxel_size = voxel_size if voxel_size is not None else (1, 1, 1)
     vmax = np.percentile(image[signal_mask], 99) if signal_mask.any() else image.max()
-    fig, axes = plt.subplots(1, 2, figsize=(12, 6.5))
-    slice_title = f"Slice {z}" + ("" if volume is None else f", volume {volume}")
-    panels = [
-        (image[:, :, z], vmax, slice_title),
-        (signal_mask[:, :, z], 1, "Signal (white) and noise (black)"),
-    ]
-    for ax, (data, top, label) in zip(axes, panels):
-        ax.imshow(
-            data.T, cmap="gray", vmin=0, vmax=top, origin="lower", interpolation="nearest"
+    fig, axes = plt.subplots(2, 3, figsize=(15, 10))
+    # Views across each axis, for images in the RAS+ patient frame
+    views = ["Sagittal", "Coronal", "Axial"]
+    for axis in range(3):
+        others = [a for a in range(3) if a != axis]
+        index = int(np.argmax(signal_mask.sum(axis=tuple(others))))
+        # Horizontal is the first remaining axis and vertical the second
+        aspect = voxel_size[others[1]] / voxel_size[others[0]]
+        label = (
+            f"{views[axis]} ({'xyz'[axis]} = {index})"
+            + ("" if volume is None else f", volume {volume}")
         )
-        ax.set_title(label)
-        ax.axis("off")
+        panels = [
+            (np.take(image, index, axis=axis), vmax, label),
+            (np.take(signal_mask, index, axis=axis), 1, "Signal (white), noise (black)"),
+        ]
+        for row, (data, top, panel_title) in enumerate(panels):
+            ax = axes[row, axis]
+            ax.imshow(
+                data.T,
+                cmap="gray",
+                vmin=0,
+                vmax=top,
+                origin="lower",
+                interpolation="nearest",
+                aspect=aspect,
+            )
+            ax.set_title(panel_title)
+            ax.axis("off")
     fig.suptitle(title, fontsize=10)
     fig.tight_layout()
     fig.savefig(path, dpi=QA_DPI)
     plt.close(fig)
 
 
-def calc_snr(im, metadata=None, bvals=None, max_volumes=5, figure_path=None):
+def calc_snr(
+    im, metadata=None, bvals=None, max_volumes=5, voxel_size=None, figure_path=None
+):
     """Estimate SNR as median(signal magnitude) / std(noise).
 
     Noise voxels come from find_noise_mask, and all other voxels are signal. For 4D
@@ -160,9 +216,16 @@ def calc_snr(im, metadata=None, bvals=None, max_volumes=5, figure_path=None):
     the std of the real or imaginary part. For magnitude images it is the std of the
     magnitude (Rayleigh-like) noise, so the two kinds of SNR are not comparable.
 
+    The first three axes of im should be in the patient frame (RAS+), so that mask sizes
+    and figure views are comparable between scans stored in different orientations.
+
+    If voxel_size (mm) is given, the extent of the signal mask along each axis is also
+    returned (see mask_size). Since ghosts are included in the signal mask, an unusually
+    large extent can be a sign of ghosting.
+
     If figure_path is given, a figure is saved there of the signal volume with the
-    highest median signal (magnitudes summed over coils), showing its slice with the
-    most signal beside the mask.
+    highest median signal (magnitudes summed over coils), showing three orthogonal
+    slices above the same slices of the mask (see save_mask_figure).
     """
     if im.ndim <= 3:
         im = im[..., np.newaxis]
@@ -206,9 +269,10 @@ def calc_snr(im, metadata=None, bvals=None, max_volumes=5, figure_path=None):
             figure_path,
             title=f"{Path(figure_path).stem}: SNR {signal_median / noise_std:.1f}",
             volume=volume if n_volumes > 1 else None,
+            voxel_size=voxel_size,
         )
 
-    return {
+    results = {
         "snr": signal_median / noise_std,
         "signal_median": signal_median,
         "noise_std": noise_std,
@@ -220,3 +284,6 @@ def calc_snr(im, metadata=None, bvals=None, max_volumes=5, figure_path=None):
         "signal_volumes": signal_volumes.tolist(),
         "noise_volumes": noise_volumes.tolist(),
     }
+    if voxel_size is not None:
+        results["mask_size_mm"] = mask_size(~noise_mask, voxel_size)
+    return results
