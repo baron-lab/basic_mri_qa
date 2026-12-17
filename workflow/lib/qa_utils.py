@@ -1,4 +1,5 @@
 import logging
+from pathlib import Path
 
 import matplotlib
 import numpy as np
@@ -119,7 +120,32 @@ def group_coils(n_images, metadata):
     return images.reshape(n_coils, -1), echo_times
 
 
-def calc_snr(im, metadata=None, bvals=None, max_volumes=5):
+def save_mask_figure(image, signal_mask, path, title="", volume=None):
+    """Save a slice of a 3D image beside the same slice of its mask.
+
+    The slice (along the 3rd axis) is the one with the most signal in the mask.
+    """
+    z = int(np.argmax(signal_mask.sum(axis=(0, 1))))
+    vmax = np.percentile(image[signal_mask], 99) if signal_mask.any() else image.max()
+    fig, axes = plt.subplots(1, 2, figsize=(12, 6.5))
+    slice_title = f"Slice {z}" + ("" if volume is None else f", volume {volume}")
+    panels = [
+        (image[:, :, z], vmax, slice_title),
+        (signal_mask[:, :, z], 1, "Signal (white) and noise (black)"),
+    ]
+    for ax, (data, top, label) in zip(axes, panels):
+        ax.imshow(
+            data.T, cmap="gray", vmin=0, vmax=top, origin="lower", interpolation="nearest"
+        )
+        ax.set_title(label)
+        ax.axis("off")
+    fig.suptitle(title, fontsize=10)
+    fig.tight_layout()
+    fig.savefig(path, dpi=QA_DPI)
+    plt.close(fig)
+
+
+def calc_snr(im, metadata=None, bvals=None, max_volumes=5, figure_path=None):
     """Estimate SNR as median(signal magnitude) / std(noise).
 
     Noise voxels come from find_noise_mask, and all other voxels are signal. For 4D
@@ -133,6 +159,10 @@ def calc_snr(im, metadata=None, bvals=None, max_volumes=5):
     For complex images the noise std is that of the complex values, i.e. sqrt(2) times
     the std of the real or imaginary part. For magnitude images it is the std of the
     magnitude (Rayleigh-like) noise, so the two kinds of SNR are not comparable.
+
+    If figure_path is given, a figure is saved there of the signal volume with the
+    highest median signal (magnitudes summed over coils), showing its slice with the
+    most signal beside the mask.
     """
     if im.ndim <= 3:
         im = im[..., np.newaxis]
@@ -163,6 +193,20 @@ def calc_snr(im, metadata=None, bvals=None, max_volumes=5):
     if noise_std == 0:
         raise RuntimeError("Noise region has no variation (masked background?).")
     signal_median = float(np.median(np.abs(signal_im[~noise_mask])))
+
+    if figure_path is not None:
+        medians = [
+            np.median(np.abs(im[..., images[:, v]])[~noise_mask]) for v in signal_volumes
+        ]
+        volume = int(signal_volumes[int(np.argmax(medians))])
+        image = np.abs(im[..., images[:, volume]]).sum(axis=-1)
+        save_mask_figure(
+            image,
+            ~noise_mask,
+            figure_path,
+            title=f"{Path(figure_path).stem}: SNR {signal_median / noise_std:.1f}",
+            volume=volume if n_volumes > 1 else None,
+        )
 
     return {
         "snr": signal_median / noise_std,

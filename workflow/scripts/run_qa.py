@@ -5,6 +5,7 @@ Called by the run_qa rule, which provides the `snakemake` object.
 
 import json
 import logging
+import os
 import re
 import sys
 from pathlib import Path
@@ -74,21 +75,22 @@ def load_bvals(image_path):
     return np.loadtxt(sidecar).ravel() if sidecar.exists() else None
 
 
-def snr(im, metadata, bvals):
-    return calc_snr(im, metadata, bvals)
+def snr(im, metadata, bvals, figure_path):
+    return calc_snr(im, metadata, bvals, figure_path=figure_path)
 
 
 def select_qa_methods(metadata, bvals):
     """Return the QA functions to run on a scan, based on its sidecars.
 
-    Each function is called as method(im, metadata, bvals) and returns a
-    JSON-serializable dict of results. It should raise RuntimeError if the scan is not
+    Each function is called as method(im, metadata, bvals, figure_path) and returns a
+    JSON-serializable dict of results. It may save a png figure of the scan to
+    figure_path, which is then linked in the results. It should raise RuntimeError if the scan is not
     suitable, which is recorded in the results without stopping the other QA.
     """
     return [snr]
 
 
-def run_qa(name, paths):
+def run_qa(name, paths, figure_dir, summary_dir):
     logger.info("Processing %s", name)
     metadata = load_metadata(paths[0])
     bvals = load_bvals(paths[0])
@@ -96,17 +98,29 @@ def run_qa(name, paths):
 
     results = {"images": [Path(path).name for path in paths]}
     for method in select_qa_methods(metadata, bvals):
+        figure_path = figure_dir / method.__name__ / f"{name}.png"
+        figure_path.parent.mkdir(parents=True, exist_ok=True)
         try:
-            results[method.__name__] = method(im, metadata, bvals)
+            result = method(im, metadata, bvals, figure_path)
+            if figure_path.exists():
+                # Relative to the summary JSON, so the outputs can be moved together
+                result["figure"] = os.path.relpath(figure_path, summary_dir)
+            results[method.__name__] = result
         except RuntimeError as err:
             logger.warning("%s failed for %s: %s", method.__name__, name, err)
             results[method.__name__] = {"error": str(err)}
     return results
 
 
-def main(image_paths, summary_path):
+def main(image_paths, summary_path, figure_dir):
+    figure_dir = Path(figure_dir)
+    figure_dir.mkdir(parents=True, exist_ok=True)
+    summary_dir = Path(summary_path).parent
     scans = group_scans(image_paths)
-    summary = {name: run_qa(name, paths) for name, paths in scans.items()}
+    summary = {
+        name: run_qa(name, paths, figure_dir, summary_dir)
+        for name, paths in scans.items()
+    }
     Path(summary_path).write_text(json.dumps(summary, indent=2) + "\n")
 
 
@@ -118,7 +132,7 @@ if __name__ == "__main__":
         format="%(asctime)s %(levelname)s %(message)s",
     )
     try:
-        main(snakemake.input.images, snakemake.output.summary)
+        main(snakemake.input.images, snakemake.output.summary, snakemake.output.figures)
     except Exception:
         logger.exception("QA failed")
         raise

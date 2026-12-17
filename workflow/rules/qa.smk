@@ -10,6 +10,8 @@ rule run_qa:
         library=Path(workflow.basedir) / "lib/qa_utils.py",
     output:
         summary=qa_summary,
+        # Figures of each scan, e.g. figures/snr/<scan>.png for the SNR mask
+        figures=directory(str(Path(qa_summary).parent / "figures")),
     log:
         bids(root=str(output_dir / "logs"), suffix="qa.log", **sessions.wildcards),
     threads: config["resources"]["threads"]

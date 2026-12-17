@@ -38,11 +38,12 @@ th:first-child, td:first-child { text-align: left; white-space: nowrap;
 td:first-child { background-color: white; }
 .date { white-space: nowrap; }
 tr.reference td { background-color: #ecf0f1; white-space: nowrap; }
+td a { color: inherit; }
 .warn { color: #c0392b; background-color: #fdecea; font-weight: bold;
         white-space: nowrap; }
 svg { width: 100%; max-width: 1100px; display: block; }
 svg text { font-size: 12px; fill: #34495e; }
-.hit { fill: transparent; }
+.hit { fill: transparent; cursor: pointer; }
 .hit:hover { stroke: #2c3e50; stroke-width: 1.5; }
 #tip { position: fixed; display: none; background: #2c3e50; color: white;
        padding: 6px 9px; border-radius: 4px; font-size: 0.85em; white-space: pre-line;
@@ -67,7 +68,8 @@ document.querySelectorAll('.hit').forEach(mark => {
 def load_results(summary_paths):
     """Return {session: path} and {scan type: {session: snr results}}.
 
-    The scan type is the scan name without its subject and session.
+    The scan type is the scan name without its subject and session. Figure paths in
+    the results are made relative to the working directory.
     """
     sessions = {}
     scan_types = defaultdict(dict)
@@ -76,7 +78,10 @@ def load_results(summary_paths):
         sessions[session] = path
         for name, results in json.loads(Path(path).read_text()).items():
             scan_type = re.sub(r"^sub-[^_]+_(ses-[^_]+_)?", "", name)
-            scan_types[scan_type][session] = results["snr"]
+            snr = results["snr"]
+            if "figure" in snr:
+                snr["figure"] = Path(path).parent / snr["figure"]
+            scan_types[scan_type][session] = snr
     return sessions, dict(sorted(scan_types.items()))
 
 
@@ -92,6 +97,13 @@ def load_start_times(scans_tsvs):
             session = Path(path).name.removesuffix("_scans.tsv").replace("_", " ")
             start_times[session] = min(times)
     return start_times
+
+
+def figure_link(result, report_dir):
+    """Return the escaped href of a result's figure, or None if it has none."""
+    if "figure" not in result:
+        return None
+    return escape(os.path.relpath(result["figure"], report_dir), quote=True)
 
 
 def compare_sessions(results, mad_threshold, min_percent):
@@ -121,7 +133,7 @@ def compare_sessions(results, mad_threshold, min_percent):
     }
 
 
-def make_warnings(scan_types, comparisons):
+def make_warnings(scan_types, comparisons, report_dir):
     items = []
     for scan_type, results in scan_types.items():
         comparison = comparisons[scan_type]
@@ -131,10 +143,12 @@ def make_warnings(scan_types, comparisons):
                 items.append(f"{scan}: SNR failed. {escape(result['error'])}")
             elif session in comparison["unusual"]:
                 percent = comparison["percent"][session]
+                link = figure_link(result, report_dir)
                 items.append(
                     f"{scan}: SNR {result['snr']:.1f} is {abs(percent):.0f}% "
                     f"{'above' if percent > 0 else 'below'} the median of "
                     f"{comparison['median']:.1f}"
+                    + (f" (<a href='{link}' target='_blank'>mask</a>)" if link else "")
                 )
     if not items:
         return "<div class='ok-box'>No unusual SNRs were found.</div>"
@@ -145,8 +159,11 @@ def make_warnings(scan_types, comparisons):
     )
 
 
-def make_chart(comparisons):
-    """Plot each SNR relative to the median of its scan type, one row per type."""
+def make_chart(scan_types, comparisons, report_dir):
+    """Plot each SNR relative to the median of its scan type, one row per type.
+
+    Clicking a mark opens the mask figure of that scan.
+    """
     comparisons = {k: c for k, c in comparisons.items() if c}
     left, right, row_height, top = 330, 1070, 30, 30
     bottom = top + row_height * len(comparisons)
@@ -202,14 +219,17 @@ def make_chart(comparisons):
                     f"<circle cx='{cx:.1f}' cy='{y}' r='5' fill='#2980b9' "
                     "fill-opacity='0.75' stroke='white'/>"
                 )
+            link = figure_link(scan_types[scan_type][session], report_dir)
             tip = (
                 f"{session}\n{scan_type}\nSNR {c['snrs'][session]:.1f} "
                 f"({percent:+.0f}% from median {c['median']:.1f})"
+                + ("\nClick to see the mask" if link else "")
             )
-            marks.append(
+            hit = (
                 f"<circle class='hit' cx='{cx:.1f}' cy='{y}' r='9' "
                 f"data-tip='{escape(tip, quote=True)}'/>"
             )
+            marks.append(f"<a href='{link}' target='_blank'>{hit}</a>" if link else hit)
     return (
         f"<svg viewBox='0 0 1100 {bottom + 10}' role='img' "
         "aria-label='SNR of each session relative to the median of its scan type'>"
@@ -254,11 +274,19 @@ def make_table(sessions, start_times, scan_types, comparisons, report_dir):
                 cells.append("<td>-</td>")
             elif "error" in result:
                 cells.append("<td class='warn'>failed</td>")
-            elif session in comparisons[name]["unusual"]:
-                arrow = "▲" if comparisons[name]["percent"][session] > 0 else "▼"
-                cells.append(f"<td class='warn'>{arrow} {result['snr']:.1f}</td>")
             else:
-                cells.append(f"<td>{result['snr']:.1f}</td>")
+                value = f"{result['snr']:.1f}"
+                link = figure_link(result, report_dir)
+                if link:
+                    value = (
+                        f"<a href='{link}' target='_blank' "
+                        f"title='Mask used for the SNR'>{value}</a>"
+                    )
+                if session in comparisons[name]["unusual"]:
+                    arrow = "▲" if comparisons[name]["percent"][session] > 0 else "▼"
+                    cells.append(f"<td class='warn'>{arrow} {value}</td>")
+                else:
+                    cells.append(f"<td>{value}</td>")
         rows.append(row(cells))
     return "<div class='scroll'><table>" + "".join(rows) + "</table></div>"
 
@@ -266,6 +294,7 @@ def make_table(sessions, start_times, scan_types, comparisons, report_dir):
 def main(
     summary_paths, scans_tsvs, report_path, version, mad_threshold, min_percent
 ):
+    report_dir = Path(report_path).parent
     sessions, scan_types = load_results(summary_paths)
     start_times = load_start_times(scans_tsvs)
     comparisons = {
@@ -284,7 +313,7 @@ def main(
 <html lang='en'><head><meta charset='utf-8'><title>{title}</title>
 <style>{STYLE}</style></head><body>
 <h1>{title}</h1>
-{make_warnings(scan_types, comparisons)}
+{make_warnings(scan_types, comparisons, report_dir)}
 <div class='summary-box'>{len(sessions)} sessions, {len(scan_types)} scan types,
 basic_mri_qa v{escape(version)}.
 <p>Each scan is compared with the same scan type in all other sessions. An SNR is marked
@@ -293,11 +322,13 @@ as unusual if it differs from the median by more than {min_percent:g}% and by mo
 SNRs should not be compared between scan types.</p>{few_note}</div>
 <h2>SNR relative to the median of each scan type</h2>
 <div class='summary-box'>
-<p>Each mark is one session; hover for details. Grey bands show the expected range, and
+<p>Each mark is one session; hover for details, or click to see the mask used for
+the SNR. Grey bands show the expected range, and
 <span style='color:#c0392b'>&#9670;</span> marks unusual values outside it.</p>
-{make_chart(comparisons)}</div>
+{make_chart(scan_types, comparisons, report_dir)}</div>
 <h2>SNR values</h2>
-{make_table(sessions, start_times, scan_types, comparisons, Path(report_path).parent)}
+<p>Click an SNR to see the slice of the scan with the most signal beside its mask.</p>
+{make_table(sessions, start_times, scan_types, comparisons, report_dir)}
 <div id='tip'></div><script>{TOOLTIP_SCRIPT}</script>
 </body></html>
 """
